@@ -1,27 +1,157 @@
+# rclone Modal backend
 
+Out-of-tree `rclone` build with an extra backend named `modal` for
+[Modal](https://modal.com) v2 Volumes. It lets rclone copy and sync between
+Modal Volumes, local filesystems, S3, and other rclone remotes.
 
-[<img src="https://rclone.org/img/logo_on_light__horizontal_color.svg" width="50%" alt="rclone logo">](https://rclone.org/#gh-light-mode-only)
-[<img src="https://rclone.org/img/logo_on_dark__horizontal_color.svg" width="50%" alt="rclone logo">](https://rclone.org/#gh-dark-mode-only)
+This backend is experimental and is not part of upstream rclone.
 
-[Website](https://rclone.org) |
-[Documentation](https://rclone.org/docs/) |
-[Download](https://rclone.org/downloads/) |
-[Contributing](CONTRIBUTING.md) |
-[Changelog](https://rclone.org/changelog/) |
-[Installation](https://rclone.org/install/) |
-[Forum](https://forum.rclone.org/)
+## Build
 
-# Rclone Out of Tree Example
+Requires Go 1.24 or newer.
 
-This is an example of how to have an out of tree backend. You might want to do this before your backend is merged into rclone, or if it isn't suitable for merging (eg uses CGO) or for some other reason.
+```sh
+make deps
+make build
+make install
+```
 
-If you `git clone` this repository and build with `go build` it will make an executable which is rclone plus an additional backend called `ram`. This is a copy of the `memory` backend as an example.
+`make install` writes `~/.local/bin/rclone` by default. Override the binary name
+or prefix when needed:
 
-This repo depends on rclone (check the `go.mod` for the version) and has one copied file from the rclone repo the `rclone.go` file where you import your backend.
+```sh
+make install BIN_NAME=rclone-modal
+make install PREFIX=/opt/local
+```
 
-The same technique will work for additional commands too.
+## Authentication
 
-License
--------
+The backend reads Modal credentials from `MODAL_TOKEN_ID` and
+`MODAL_TOKEN_SECRET`, or from `.modal.toml`. Token values are not rclone backend
+options.
 
-This is free software under the terms of the MIT license (check the [COPYING file](/COPYING) included in this package).
+Useful options and environment variables:
+
+- `profile`: Modal profile from `.modal.toml`; falls back to `MODAL_PROFILE`,
+  then the active profile.
+- `environment`: Modal environment name; falls back to `MODAL_ENVIRONMENT`,
+  then the selected profile environment.
+- `MODAL_CONFIG_PATH`: alternate path to `.modal.toml`.
+- `MODAL_SERVER_URL`: alternate Modal API URL.
+- `sidecar_metadata`: preserve source mtimes through a sidecar file. Default:
+  `true`.
+- `create_volumes`: create missing Modal Volumes on write or mkdir. Default:
+  `false`.
+
+## Paths
+
+Use the backend directly:
+
+```sh
+rclone lsd :modal:
+rclone lsf :modal:my-volume/path
+```
+
+Or configure a named remote:
+
+```sh
+rclone config create modal-prod modal
+rclone config update modal-prod profile=work environment=main
+```
+
+Path format:
+
+```text
+:modal:volume-name/path/inside/volume
+modal-prod:volume-name/path/inside/volume
+```
+
+The first path segment is the Modal Volume name. The rest is the path inside
+that Volume.
+
+Operations resolve Volumes from Modal's existing Volume list and do not create
+missing Volumes by default. This avoids creating empty Volumes from typos in
+paths such as `:modal:prod-data`.
+
+To allow write commands to create missing Volumes, opt in explicitly:
+
+```sh
+rclone copy ./data :modal:new-volume/data --modal-create-volumes
+rclone mkdir :modal:new-volume --modal-create-volumes
+```
+
+## Examples
+
+```sh
+rclone lsd :modal:
+rclone lsf :modal:my-volume/datasets/
+rclone copy ./data :modal:my-volume/data
+rclone sync ./data :modal:my-volume/data
+rclone sync :modal:my-volume/data ./data
+rclone sync s3remote:bucket/prefix :modal:my-volume/prefix
+```
+
+## Sync Metadata
+
+Modal's v2 Volume API exposes size and Modal's own mtime, but not a full-file
+hash, and uploads cannot set the destination mtime. This backend reports no
+hashes, so checksum mode cannot compare Modal files by a Modal-side hash.
+
+With `sidecar_metadata = true`, uploads write `.rclone-modal-metadata.json` at
+the Volume root. The sidecar records the source mtime plus Modal's size and
+physical mtime for files written through this backend. Later listings return
+the source mtime only while the current Modal size and physical mtime still
+match the sidecar entry; otherwise they fall back to Modal's native mtime.
+
+The sidecar is hidden from listings while sidecar metadata is enabled.
+
+If the sidecar JSON is missing, unreadable, or corrupt, the backend ignores it
+and falls back to Modal's native mtime.
+
+The sidecar is not safe against concurrent rclone processes writing to the same
+Volume; the last writer can overwrite another process's metadata updates.
+
+If files are changed or deleted outside this backend, prune stale sidecar
+entries with:
+
+```sh
+rclone backend prune-metadata :modal:my-volume
+```
+
+Use a path remote such as `:modal:my-volume/data` to prune only metadata entries
+under that path.
+
+Disable sidecar metadata to expose only native Modal metadata:
+
+```sh
+rclone sync ./data :modal:my-volume/data --modal-sidecar-metadata=false
+```
+
+With sidecar metadata disabled, repeated syncs may need `--size-only` or
+`--ignore-times`. `--size-only` can miss same-size content changes;
+`--ignore-times` recopies even unchanged files.
+
+## Limitations and Notes
+
+The backend does not support server-side `Move` or `Copy`, setting destination
+modtimes with `SetModTime`, `About`, or Modal-side hashes.
+
+For predictable sidecar metadata, use a single writer process per Volume. The
+sidecar is just a file in the Volume, so concurrent writers can overwrite each
+other's metadata updates.
+
+Metadata updates are debounced briefly and flushed on shutdown, but each flush
+still rewrites the full sidecar. Large syncs with many small files can spend
+substantial time and API calls updating metadata.
+
+Uploads spool the full source object to local temporary storage so missing-block
+retries can reread blocks. Uploading a 100 GB file needs roughly 100 GB of
+temporary disk space.
+
+The backend uses Modal's direct v2 Volume file APIs from outside Modal
+containers. It does not call `commit()`, and there is no backend `commit`
+command or `commit_interval` option.
+
+## License
+
+MIT. See [COPYING](COPYING).
