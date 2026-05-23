@@ -1,0 +1,73 @@
+---
+name: Release
+
+'on':
+  push:
+    tags:
+      - "v*-modal"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit tests
+        run: go test ./...
+
+      - name: Validate release tag
+        id: vars
+        run: |
+          rclone_version="$(go list -m -f '{{ .Version }}' github.com/rclone/rclone)"
+          expected="${rclone_version}-modal"
+          if [ "${GITHUB_REF_NAME}" != "${expected}" ]; then
+            echo "release tag ${GITHUB_REF_NAME} does not match ${expected}" >&2
+            exit 1
+          fi
+          echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Build all targets
+        run: |
+          mkdir -p dist
+          LDFLAGS="-s -w -X github.com/rclone/rclone/fs.Version=${{ steps.vars.outputs.version }}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags "$LDFLAGS" -o dist/rclone-modal-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+            go build -trimpath -ldflags "$LDFLAGS" -o dist/rclone-modal-linux-arm64 .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 \
+            go build -trimpath -ldflags "$LDFLAGS" -o dist/rclone-modal-darwin-amd64 .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+            go build -trimpath -ldflags "$LDFLAGS" -o dist/rclone-modal-darwin-arm64 .
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum \
+            rclone-modal-linux-amd64 \
+            rclone-modal-linux-arm64 \
+            rclone-modal-darwin-amd64 \
+            rclone-modal-darwin-arm64 \
+            > SHA256SUMS
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/rclone-modal-linux-amd64
+            dist/rclone-modal-linux-arm64
+            dist/rclone-modal-darwin-amd64
+            dist/rclone-modal-darwin-arm64
+            dist/SHA256SUMS
+          generate_release_notes: true
