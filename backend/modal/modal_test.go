@@ -33,6 +33,8 @@ type testModalServer struct {
 	releaseListFiles chan struct{}
 	removeMu         sync.Mutex
 	removeRequests   []*pb.VolumeRemoveFile2Request
+	listMu           sync.Mutex
+	listPaths        []string
 	getOrCreateCalls atomic.Int64
 	putFilesCalls    atomic.Int64
 }
@@ -54,6 +56,9 @@ func (s *testModalServer) VolumeList(context.Context, *pb.VolumeListRequest) (*p
 }
 
 func (s *testModalServer) VolumeListFiles2(req *pb.VolumeListFiles2Request, stream grpc.ServerStreamingServer[pb.VolumeListFiles2Response]) error {
+	s.listMu.Lock()
+	s.listPaths = append(s.listPaths, req.GetPath())
+	s.listMu.Unlock()
 	if s.listFilesStarted != nil {
 		s.listFilesStarted <- req
 		select {
@@ -125,6 +130,52 @@ func TestNewFsRootFileReturnsErrorIsFile(t *testing.T) {
 	if modalFs.root != "vol/path" {
 		t.Fatalf("root = %q, want %q", modalFs.root, "vol/path")
 	}
+}
+
+func TestNewObjectQueriesExactPath(t *testing.T) {
+	server := &testModalServer{
+		volumes: []*pb.VolumeListItem{
+			pb.VolumeListItem_builder{Label: "vol", VolumeId: "volume-id"}.Build(),
+		},
+		entries: []*pb.FileEntry{
+			pb.FileEntry_builder{Path: "dir/file.txt", Type: pb.FileEntry_FILE, Mtime: 100, Size: 7}.Build(),
+		},
+	}
+	serverURL := startTestModalServer(t, server)
+
+	t.Setenv("MODAL_CONFIG_PATH", filepath.Join(t.TempDir(), "modal.toml"))
+	t.Setenv("MODAL_SERVER_URL", serverURL)
+	t.Setenv("MODAL_TOKEN_ID", "token-id")
+	t.Setenv("MODAL_TOKEN_SECRET", "token-secret")
+	t.Setenv("MODAL_ENVIRONMENT", "main")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	f, err := NewFs(ctx, "modal", "vol", configmap.Simple{"sidecar_metadata": "false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modalFs := f.(*Fs)
+	defer func() { _ = modalFs.Shutdown(ctx) }()
+
+	obj, err := f.NewObject(ctx, "dir/file.txt")
+	if err != nil {
+		t.Fatalf("NewObject: %v", err)
+	}
+	if obj.Size() != 7 {
+		t.Fatalf("Size = %d, want 7", obj.Size())
+	}
+
+	server.listMu.Lock()
+	paths := append([]string(nil), server.listPaths...)
+	server.listMu.Unlock()
+	for _, p := range paths {
+		if p == "dir/file.txt" {
+			return
+		}
+	}
+	t.Fatalf("expected a VolumeListFiles2 request for exact path %q, got %v", "dir/file.txt", paths)
 }
 
 func TestObjectOpenDownloadsURLsLazily(t *testing.T) {
@@ -380,6 +431,85 @@ func TestMetadataWritesDebouncedUntilShutdown(t *testing.T) {
 	}
 	if calls := server.putFilesCalls.Load(); calls != 1 {
 		t.Fatalf("VolumePutFiles2 calls after Shutdown = %d, want 1", calls)
+	}
+}
+
+func TestMetadataReadFailureDoesNotClobber(t *testing.T) {
+	blockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer blockServer.Close()
+
+	server := &testModalServer{
+		volumes: []*pb.VolumeListItem{
+			pb.VolumeListItem_builder{Label: "vol", VolumeId: "volume-id"}.Build(),
+		},
+		getURLs: []string{blockServer.URL + "/block"},
+	}
+	serverURL := startTestModalServer(t, server)
+
+	t.Setenv("MODAL_CONFIG_PATH", filepath.Join(t.TempDir(), "modal.toml"))
+	t.Setenv("MODAL_SERVER_URL", serverURL)
+	t.Setenv("MODAL_TOKEN_ID", "token-id")
+	t.Setenv("MODAL_TOKEN_SECRET", "token-secret")
+	t.Setenv("MODAL_ENVIRONMENT", "main")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	f, err := NewFs(ctx, "modal", "vol", configmap.Simple{"sidecar_metadata": "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modalFs := f.(*Fs)
+
+	// The existing sidecar cannot be downloaded (block server returns 500). The
+	// backend must not flush a partial index over it.
+	modalFs.setMetadataEntry(ctx, "file", metadataEntry{Size: 1})
+	if err := modalFs.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls := server.putFilesCalls.Load(); calls != 0 {
+		t.Fatalf("VolumePutFiles2 calls = %d, want 0 (must not clobber unreadable sidecar)", calls)
+	}
+}
+
+func TestPutBlockRetriesTransientFailures(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if atomic.AddInt32(&calls, 1) <= 2 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	body, err := putBlock(context.Background(), srv.URL, []byte("data"))
+	if err != nil {
+		t.Fatalf("putBlock: %v", err)
+	}
+	if string(body) != "ok" {
+		t.Fatalf("body = %q, want %q", body, "ok")
+	}
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Fatalf("PUT attempts = %d, want 3 (2 transient failures then success)", got)
+	}
+}
+
+func TestPutBlockDoesNotRetryClientErrors(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	if _, err := putBlock(context.Background(), srv.URL, []byte("data")); err == nil {
+		t.Fatal("expected error on 400")
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("PUT attempts = %d, want 1 (4xx is not retried)", got)
 	}
 }
 

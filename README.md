@@ -140,9 +140,10 @@ For predictable sidecar metadata, use a single writer process per Volume. The
 sidecar is just a file in the Volume, so concurrent writers can overwrite each
 other's metadata updates.
 
-Metadata updates are debounced briefly and flushed on shutdown, but each flush
-still rewrites the full sidecar. Large syncs with many small files can spend
-substantial time and API calls updating metadata.
+Metadata updates are debounced briefly, flushed periodically during long syncs,
+and flushed on shutdown, but each flush still rewrites the full sidecar. Large
+syncs with many small files can spend substantial time and API calls updating
+metadata.
 
 Uploads spool the full source object to local temporary storage so missing-block
 retries can reread blocks. Uploading a 100 GB file needs roughly 100 GB of

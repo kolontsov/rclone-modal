@@ -14,7 +14,13 @@ import (
 	pb "github.com/modal-labs/modal-client/go/proto/modal_proto"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/hash"
+	"golang.org/x/sync/errgroup"
 )
+
+// blockUploadConcurrency bounds parallel block uploads within a single file.
+// rclone already parallelizes across files via --transfers, so this stays
+// modest to avoid transfers*concurrency request fan-out.
+const blockUploadConcurrency = 8
 
 type Object struct {
 	fs           *Fs
@@ -228,25 +234,35 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			o.modTime = src.ModTime(ctx)
 			o.fs.setMetadataEntry(ctx, o.remote, metadataEntry{
 				Size:            size,
-				PhysicalModTime: o.physicalTime.Format(time.RFC3339Nano),
-				SourceModTime:   o.modTime.Format(time.RFC3339Nano),
+				PhysicalModTime: o.physicalTime.UTC().Format(time.RFC3339Nano),
+				SourceModTime:   o.modTime.UTC().Format(time.RFC3339Nano),
 			})
 			return nil
 		}
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(blockUploadConcurrency)
 		for _, missingBlock := range missing {
 			blockIndex := int(missingBlock.GetBlockIndex())
 			if missingBlock.GetFileIndex() != 0 || blockIndex < 0 || blockIndex >= len(blockSizes) {
 				return fmt.Errorf("modal requested invalid block file=%d block=%d", missingBlock.GetFileIndex(), missingBlock.GetBlockIndex())
 			}
-			block, err := readBlock(tmp, blockIndex, blockSizes[blockIndex])
-			if err != nil {
-				return err
-			}
-			putResponse, err := putBlock(ctx, missingBlock.GetPutUrl(), block)
-			if err != nil {
-				return err
-			}
-			blockReqs[blockIndex].SetPutResponse(putResponse)
+			putURL := missingBlock.GetPutUrl()
+			g.Go(func() error {
+				// Each goroutine writes a distinct blockReqs index, so no lock is needed.
+				block, err := readBlock(tmp, blockIndex, blockSizes[blockIndex])
+				if err != nil {
+					return err
+				}
+				putResponse, err := putBlock(gctx, putURL, block)
+				if err != nil {
+					return err
+				}
+				blockReqs[blockIndex].SetPutResponse(putResponse)
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return err
 		}
 	}
 	return fmt.Errorf("modal upload did not converge after block uploads")
@@ -262,23 +278,48 @@ func readBlock(tmp *os.File, blockIndex int, size int) ([]byte, error) {
 }
 
 func putBlock(ctx context.Context, putURL string, block []byte) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		body, status, err := putBlockOnce(ctx, putURL, block)
+		if err == nil && status >= 200 && status < 300 {
+			return body, nil
+		}
+		if err != nil {
+			lastErr = err // network/timeout: retriable
+		} else if status == 429 || status >= 500 {
+			lastErr = fmt.Errorf("upload block: %d: %s", status, string(body)) // transient server: retriable
+		} else {
+			return nil, fmt.Errorf("upload block: %d: %s", status, string(body)) // 4xx: not retriable
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, lastErr
+}
+
+func putBlockOnce(ctx context.Context, putURL string, block []byte) ([]byte, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL, bytes.NewReader(block))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, resp.StatusCode, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("upload block: %s: %s", resp.Status, string(body))
-	}
-	return body, nil
+	return body, resp.StatusCode, nil
 }
 
 func (f *Fs) volumePutFiles(ctx context.Context, files []*pb.VolumePutFiles2Request_File) (*pb.VolumePutFiles2Response, error) {

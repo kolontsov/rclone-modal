@@ -96,43 +96,104 @@ func (f *Fs) loadMetadataLocked(ctx context.Context) {
 	f.metaLoaded = true
 	f.meta = &metadataIndex{Version: 1, Files: map[string]metadataEntry{}}
 	if f.volumeID == "" {
+		f.metaReadOK = true
 		return
 	}
-	resp, err := f.client.stub.VolumeGetFile2(ctx, pb.VolumeGetFile2Request_builder{
-		VolumeId: f.volumeID,
-		Path:     metadataPath,
-	}.Build())
-	if err != nil {
+	meta, err := f.readMetadata(ctx)
+	if err == nil {
+		f.meta = meta
+		f.metaReadOK = true
 		return
 	}
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		f.metaReadOK = true // no sidecar yet; writing a fresh one is safe
+		return
+	}
+	// The existing sidecar could not be read (transient Modal error, partial
+	// download, or corruption). Fall back to native mtime for reads, but refuse
+	// to write so we never overwrite a real sidecar with a partial index.
+	f.metaReadOK = false
+	fs.Errorf(f, "Could not read sidecar metadata (%v); leaving it unchanged this session", err)
+}
+
+// readMetadata fetches and parses the sidecar, retrying the whole read on
+// transient errors. Returns fs.ErrorObjectNotFound when the sidecar is absent.
+func (f *Fs) readMetadata(ctx context.Context) (*metadataIndex, error) {
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		resp, err := f.client.stub.VolumeGetFile2(ctx, pb.VolumeGetFile2Request_builder{
+			VolumeId: f.volumeID,
+			Path:     metadataPath,
+		}.Build())
+		if err != nil {
+			if errors.Is(translateError(err), fs.ErrorObjectNotFound) {
+				return nil, fs.ErrorObjectNotFound
+			}
+			lastErr = err
+			if !isRetriableGRPCError(err) || ctx.Err() != nil {
+				return nil, translateError(err)
+			}
+		} else {
+			data, derr := readVolumeURLs(ctx, resp.GetGetUrls())
+			if derr == nil {
+				if len(data) == 0 {
+					return &metadataIndex{Version: 1, Files: map[string]metadataEntry{}}, nil
+				}
+				var meta metadataIndex
+				if uerr := json.Unmarshal(data, &meta); uerr != nil {
+					// Successfully downloaded but unparseable: real corruption, not
+					// transient. Return the error so we don't clobber it.
+					return nil, fmt.Errorf("parse sidecar metadata: %w", uerr)
+				}
+				if meta.Files == nil {
+					meta.Files = map[string]metadataEntry{}
+				}
+				if meta.Version == 0 {
+					meta.Version = 1
+				}
+				return &meta, nil
+			}
+			lastErr = derr
+			if ctx.Err() != nil {
+				return nil, derr
+			}
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, translateError(lastErr)
+}
+
+func readVolumeURLs(ctx context.Context, urls []string) ([]byte, error) {
 	var data bytes.Buffer
-	for _, getURL := range resp.GetGetUrls() {
+	for _, getURL := range urls {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, getURL, nil)
 		if err != nil {
-			return
+			return nil, err
 		}
 		httpResp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			return
+			return nil, err
 		}
 		if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 			_ = httpResp.Body.Close()
-			return
+			return nil, fmt.Errorf("read block: %s", httpResp.Status)
 		}
 		_, err = io.Copy(&data, httpResp.Body)
 		closeErr := httpResp.Body.Close()
-		if err != nil || closeErr != nil {
-			return
+		if err != nil {
+			return nil, err
+		}
+		if closeErr != nil {
+			return nil, closeErr
 		}
 	}
-	var meta metadataIndex
-	if err := json.Unmarshal(data.Bytes(), &meta); err != nil {
-		return
-	}
-	if meta.Files == nil {
-		meta.Files = map[string]metadataEntry{}
-	}
-	f.meta = &meta
+	return data.Bytes(), nil
 }
 
 func (f *Fs) setMetadataEntry(ctx context.Context, remote string, entry metadataEntry) {
@@ -242,38 +303,23 @@ func (f *Fs) pruneMissingMetadata(ctx context.Context) (metadataPruneResult, err
 }
 
 func (f *Fs) listExistingVolumeFiles(ctx context.Context) (map[string]bool, int, error) {
-	stream, err := f.client.stub.VolumeListFiles2(ctx, pb.VolumeListFiles2Request_builder{
-		VolumeId:  f.volumeID,
-		Path:      clean(f.rootDir),
-		Recursive: true,
-	}.Build())
+	entries, err := f.listFiles(ctx, f.volumeID, clean(f.rootDir), true)
 	if err != nil {
-		if f.rootDir != "" && errors.Is(translateError(err), fs.ErrorObjectNotFound) {
+		if f.rootDir != "" && errors.Is(err, fs.ErrorObjectNotFound) {
 			return map[string]bool{}, 0, nil
 		}
-		return nil, 0, translateError(err)
+		return nil, 0, err
 	}
 
 	existing := map[string]bool{}
-	for {
-		resp, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return existing, len(existing), nil
+	for _, item := range entries {
+		volumePath := clean(item.GetPath())
+		if item.GetType() != pb.FileEntry_FILE || volumePath == "" || volumePath == metadataPath {
+			continue
 		}
-		if err != nil {
-			if f.rootDir != "" && errors.Is(translateError(err), fs.ErrorObjectNotFound) {
-				return map[string]bool{}, 0, nil
-			}
-			return nil, 0, translateError(err)
-		}
-		for _, item := range resp.GetEntries() {
-			volumePath := clean(item.GetPath())
-			if item.GetType() != pb.FileEntry_FILE || volumePath == "" || volumePath == metadataPath {
-				continue
-			}
-			existing[volumePath] = true
-		}
+		existing[volumePath] = true
 	}
+	return existing, len(existing), nil
 }
 
 func metadataPathInScope(rootDir, volumePath string) bool {
@@ -284,10 +330,25 @@ func metadataPathInScope(rootDir, volumePath string) bool {
 }
 
 func (f *Fs) markMetadataDirtyLocked() {
-	if !f.opt.SidecarMetadata || f.volumeID == "" {
+	if !f.opt.SidecarMetadata || f.volumeID == "" || !f.metaReadOK {
 		return
 	}
+	wasDirty := f.metaDirty
 	f.metaDirty = true
+	if !wasDirty {
+		f.metaDirtySince = time.Now()
+	}
+	// If uploads have kept resetting the debounce timer past the cap, flush now
+	// so a long sync persists incrementally instead of only at Shutdown.
+	if time.Since(f.metaDirtySince) >= metadataMaxFlushWait {
+		f.metaDirtySince = time.Now()
+		if f.metaTimer != nil {
+			f.metaTimer.Stop()
+			f.metaTimer = nil
+		}
+		go f.flushMetadataAsync()
+		return
+	}
 	if f.metaTimer == nil {
 		f.metaTimer = time.AfterFunc(metadataWriteDelay, f.flushMetadataAsync)
 		return
@@ -339,8 +400,12 @@ func (f *Fs) writeMetadata(ctx context.Context) error {
 	defer f.metaWriteMu.Unlock()
 
 	f.mu.Lock()
+	readOK := f.metaReadOK
 	meta := cloneMetadataIndex(f.meta)
 	f.mu.Unlock()
+	if !readOK {
+		return nil // never overwrite a sidecar we could not read
+	}
 
 	data, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
