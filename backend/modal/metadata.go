@@ -242,38 +242,23 @@ func (f *Fs) pruneMissingMetadata(ctx context.Context) (metadataPruneResult, err
 }
 
 func (f *Fs) listExistingVolumeFiles(ctx context.Context) (map[string]bool, int, error) {
-	stream, err := f.client.stub.VolumeListFiles2(ctx, pb.VolumeListFiles2Request_builder{
-		VolumeId:  f.volumeID,
-		Path:      clean(f.rootDir),
-		Recursive: true,
-	}.Build())
+	entries, err := f.listFiles(ctx, f.volumeID, clean(f.rootDir), true)
 	if err != nil {
-		if f.rootDir != "" && errors.Is(translateError(err), fs.ErrorObjectNotFound) {
+		if f.rootDir != "" && errors.Is(err, fs.ErrorObjectNotFound) {
 			return map[string]bool{}, 0, nil
 		}
-		return nil, 0, translateError(err)
+		return nil, 0, err
 	}
 
 	existing := map[string]bool{}
-	for {
-		resp, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return existing, len(existing), nil
+	for _, item := range entries {
+		volumePath := clean(item.GetPath())
+		if item.GetType() != pb.FileEntry_FILE || volumePath == "" || volumePath == metadataPath {
+			continue
 		}
-		if err != nil {
-			if f.rootDir != "" && errors.Is(translateError(err), fs.ErrorObjectNotFound) {
-				return map[string]bool{}, 0, nil
-			}
-			return nil, 0, translateError(err)
-		}
-		for _, item := range resp.GetEntries() {
-			volumePath := clean(item.GetPath())
-			if item.GetType() != pb.FileEntry_FILE || volumePath == "" || volumePath == metadataPath {
-				continue
-			}
-			existing[volumePath] = true
-		}
+		existing[volumePath] = true
 	}
+	return existing, len(existing), nil
 }
 
 func metadataPathInScope(rootDir, volumePath string) bool {
@@ -287,7 +272,22 @@ func (f *Fs) markMetadataDirtyLocked() {
 	if !f.opt.SidecarMetadata || f.volumeID == "" {
 		return
 	}
+	wasDirty := f.metaDirty
 	f.metaDirty = true
+	if !wasDirty {
+		f.metaDirtySince = time.Now()
+	}
+	// If uploads have kept resetting the debounce timer past the cap, flush now
+	// so a long sync persists incrementally instead of only at Shutdown.
+	if time.Since(f.metaDirtySince) >= metadataMaxFlushWait {
+		f.metaDirtySince = time.Now()
+		if f.metaTimer != nil {
+			f.metaTimer.Stop()
+			f.metaTimer = nil
+		}
+		go f.flushMetadataAsync()
+		return
+	}
 	if f.metaTimer == nil {
 		f.metaTimer = time.AfterFunc(metadataWriteDelay, f.flushMetadataAsync)
 		return

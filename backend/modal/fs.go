@@ -26,6 +26,10 @@ const (
 	defaultEndpoint    = "https://api.modal.com:443"
 	metadataPath       = ".rclone-modal-metadata.json"
 	metadataWriteDelay = 2 * time.Second
+	// metadataMaxFlushWait caps how long dirty metadata may sit unwritten while
+	// uploads keep resetting the debounce timer, so a crash during a long sync
+	// doesn't lose the whole accumulated index.
+	metadataMaxFlushWait = 30 * time.Second
 )
 
 func init() {
@@ -62,21 +66,22 @@ type Options struct {
 
 // Fs represents a Modal Volume remote.
 type Fs struct {
-	name        string
-	root        string
-	opt         Options
-	client      *client
-	volumeName  string
-	rootDir     string
-	volumeID    string
-	volumeMu    sync.Mutex
-	features    *fs.Features
-	mu          sync.Mutex
-	metaWriteMu sync.Mutex
-	metaTimer   *time.Timer
-	metaDirty   bool
-	meta        *metadataIndex
-	metaLoaded  bool
+	name           string
+	root           string
+	opt            Options
+	client         *client
+	volumeName     string
+	rootDir        string
+	volumeID       string
+	volumeMu       sync.Mutex
+	features       *fs.Features
+	mu             sync.Mutex
+	metaWriteMu    sync.Mutex
+	metaTimer      *time.Timer
+	metaDirty      bool
+	metaDirtySince time.Time
+	meta           *metadataIndex
+	metaLoaded     bool
 }
 
 func (f *Fs) Name() string { return f.name }
@@ -229,35 +234,63 @@ func (f *Fs) isListedMetadataRemote(remote string, addVolume bool) bool {
 	return clean(volumeRemote) == metadataPath
 }
 
-func (f *Fs) statRaw(ctx context.Context, remote string) (*Object, error) {
-	want := f.volumePath(remote)
-	parent := clean(path.Dir(want))
-	if parent == "." {
-		parent = ""
-	}
-	stream, err := f.client.stub.VolumeListFiles2(ctx, pb.VolumeListFiles2Request_builder{
-		VolumeId:  f.volumeID,
-		Path:      parent,
-		Recursive: false,
-	}.Build())
-	if err != nil {
-		return nil, translateError(err)
-	}
-	for {
-		resp, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return nil, fs.ErrorObjectNotFound
-		}
-		if err != nil {
-			return nil, translateError(err)
-		}
-		for _, item := range resp.GetEntries() {
-			if clean(item.GetPath()) == want && item.GetType() == pb.FileEntry_FILE {
-				mtime := time.Unix(int64(item.GetMtime()), 0)
-				return &Object{fs: f, remote: remote, size: int64(item.GetSize()), modTime: mtime, physicalTime: mtime}, nil
+// listFiles streams VolumeListFiles2, buffering all entries and restarting the
+// whole listing on transient gRPC errors. Modal occasionally drops large
+// recursive list streams mid-flight with codes.Internal; entries are returned
+// only after a complete successful listing, so retries never double-report.
+func (f *Fs) listFiles(ctx context.Context, volumeID, dir string, recurse bool) ([]*pb.FileEntry, error) {
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		stream, err := f.client.stub.VolumeListFiles2(ctx, pb.VolumeListFiles2Request_builder{
+			VolumeId:  volumeID,
+			Path:      dir,
+			Recursive: recurse,
+		}.Build())
+		if err == nil {
+			var entries []*pb.FileEntry
+			for {
+				resp, recvErr := stream.Recv()
+				if errors.Is(recvErr, io.EOF) {
+					return entries, nil
+				}
+				if recvErr != nil {
+					err = recvErr
+					break
+				}
+				entries = append(entries, resp.GetEntries()...)
 			}
 		}
+		lastErr = err
+		if !isRetriableGRPCError(err) || ctx.Err() != nil {
+			return nil, translateError(err)
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
+	return nil, translateError(lastErr)
+}
+
+func (f *Fs) statRaw(ctx context.Context, remote string) (*Object, error) {
+	want := f.volumePath(remote)
+	// Modal's VolumeListFiles2 returns just the single file's description when
+	// Path points at a file, so we query the exact path rather than listing the
+	// whole parent directory and filtering (which is O(N) per stat).
+	entries, err := f.listFiles(ctx, f.volumeID, want, false)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range entries {
+		if clean(item.GetPath()) == want && item.GetType() == pb.FileEntry_FILE {
+			mtime := time.Unix(int64(item.GetMtime()), 0)
+			return &Object{fs: f, remote: remote, size: int64(item.GetSize()), modTime: mtime, physicalTime: mtime}, nil
+		}
+	}
+	return nil, fs.ErrorObjectNotFound
 }
 
 func (f *Fs) listVolumes(ctx context.Context) (fs.DirEntries, error) {
@@ -277,41 +310,29 @@ func (f *Fs) listVolume(ctx context.Context, volumeName, volumeID, dir string, r
 	if addVolume && f.opt.SidecarMetadata {
 		metaFs = &Fs{name: f.name, root: volumeName, opt: f.opt, client: f.client, volumeName: volumeName, volumeID: volumeID}
 	}
-	stream, err := f.client.stub.VolumeListFiles2(ctx, pb.VolumeListFiles2Request_builder{
-		VolumeId:  volumeID,
-		Path:      clean(dir),
-		Recursive: recurse,
-	}.Build())
+	entries, err := f.listFiles(ctx, volumeID, clean(dir), recurse)
 	if err != nil {
-		return translateError(err)
+		return err
 	}
-	for {
-		resp, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return nil
+	for _, item := range entries {
+		remote := f.remoteFromVolumePathFor(volumeName, item.GetPath(), addVolume)
+		if remote == "" || f.isListedMetadataRemote(remote, addVolume) {
+			continue
 		}
-		if err != nil {
-			return translateError(err)
-		}
-		for _, item := range resp.GetEntries() {
-			remote := f.remoteFromVolumePathFor(volumeName, item.GetPath(), addVolume)
-			if remote == "" || f.isListedMetadataRemote(remote, addVolume) {
-				continue
+		mtime := time.Unix(int64(item.GetMtime()), 0)
+		switch item.GetType() {
+		case pb.FileEntry_DIRECTORY:
+			if err := fn(fs.NewDir(remote, mtime)); err != nil {
+				return err
 			}
-			mtime := time.Unix(int64(item.GetMtime()), 0)
-			switch item.GetType() {
-			case pb.FileEntry_DIRECTORY:
-				if err := fn(fs.NewDir(remote, mtime)); err != nil {
-					return err
-				}
-			case pb.FileEntry_FILE:
-				obj := metaFs.applyMetadataForVolumePath(ctx, &Object{fs: f, remote: remote, size: int64(item.GetSize()), modTime: mtime, physicalTime: mtime}, item.GetPath())
-				if err := fn(obj); err != nil {
-					return err
-				}
+		case pb.FileEntry_FILE:
+			obj := metaFs.applyMetadataForVolumePath(ctx, &Object{fs: f, remote: remote, size: int64(item.GetSize()), modTime: mtime, physicalTime: mtime}, item.GetPath())
+			if err := fn(obj); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
 }
 
 // List the objects and directories in dir into entries.
@@ -385,26 +406,10 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 		}
 		return nil, err
 	}
-	want := f.volumePath(remote)
-	var obj *Object
-	parent := clean(path.Dir(want))
-	if parent == "." {
-		parent = ""
-	}
-	err := f.listVolume(ctx, f.volumeName, f.volumeID, parent, false, false, func(entry fs.DirEntry) error {
-		o, ok := entry.(*Object)
-		if ok && f.volumePath(o.remote) == want {
-			obj = o
-		}
-		return nil
-	})
+	obj, err := f.statRaw(ctx, remote)
 	if err != nil {
 		return nil, err
 	}
-	if obj == nil {
-		return nil, fs.ErrorObjectNotFound
-	}
-	obj.remote = remote
 	return f.applyMetadata(ctx, obj), nil
 }
 

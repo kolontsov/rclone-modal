@@ -33,6 +33,8 @@ type testModalServer struct {
 	releaseListFiles chan struct{}
 	removeMu         sync.Mutex
 	removeRequests   []*pb.VolumeRemoveFile2Request
+	listMu           sync.Mutex
+	listPaths        []string
 	getOrCreateCalls atomic.Int64
 	putFilesCalls    atomic.Int64
 }
@@ -54,6 +56,9 @@ func (s *testModalServer) VolumeList(context.Context, *pb.VolumeListRequest) (*p
 }
 
 func (s *testModalServer) VolumeListFiles2(req *pb.VolumeListFiles2Request, stream grpc.ServerStreamingServer[pb.VolumeListFiles2Response]) error {
+	s.listMu.Lock()
+	s.listPaths = append(s.listPaths, req.GetPath())
+	s.listMu.Unlock()
 	if s.listFilesStarted != nil {
 		s.listFilesStarted <- req
 		select {
@@ -125,6 +130,52 @@ func TestNewFsRootFileReturnsErrorIsFile(t *testing.T) {
 	if modalFs.root != "vol/path" {
 		t.Fatalf("root = %q, want %q", modalFs.root, "vol/path")
 	}
+}
+
+func TestNewObjectQueriesExactPath(t *testing.T) {
+	server := &testModalServer{
+		volumes: []*pb.VolumeListItem{
+			pb.VolumeListItem_builder{Label: "vol", VolumeId: "volume-id"}.Build(),
+		},
+		entries: []*pb.FileEntry{
+			pb.FileEntry_builder{Path: "dir/file.txt", Type: pb.FileEntry_FILE, Mtime: 100, Size: 7}.Build(),
+		},
+	}
+	serverURL := startTestModalServer(t, server)
+
+	t.Setenv("MODAL_CONFIG_PATH", filepath.Join(t.TempDir(), "modal.toml"))
+	t.Setenv("MODAL_SERVER_URL", serverURL)
+	t.Setenv("MODAL_TOKEN_ID", "token-id")
+	t.Setenv("MODAL_TOKEN_SECRET", "token-secret")
+	t.Setenv("MODAL_ENVIRONMENT", "main")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	f, err := NewFs(ctx, "modal", "vol", configmap.Simple{"sidecar_metadata": "false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modalFs := f.(*Fs)
+	defer func() { _ = modalFs.Shutdown(ctx) }()
+
+	obj, err := f.NewObject(ctx, "dir/file.txt")
+	if err != nil {
+		t.Fatalf("NewObject: %v", err)
+	}
+	if obj.Size() != 7 {
+		t.Fatalf("Size = %d, want 7", obj.Size())
+	}
+
+	server.listMu.Lock()
+	paths := append([]string(nil), server.listPaths...)
+	server.listMu.Unlock()
+	for _, p := range paths {
+		if p == "dir/file.txt" {
+			return
+		}
+	}
+	t.Fatalf("expected a VolumeListFiles2 request for exact path %q, got %v", "dir/file.txt", paths)
 }
 
 func TestObjectOpenDownloadsURLsLazily(t *testing.T) {
