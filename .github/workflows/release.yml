@@ -5,6 +5,7 @@ name: Release
   push:
     tags:
       - "v*-modal"
+      - "v*-modal.*"
 
 permissions:
   contents: write
@@ -31,11 +32,14 @@ jobs:
         id: vars
         run: |
           rclone_version="$(go list -m -f '{{ .Version }}' github.com/rclone/rclone)"
-          expected="${rclone_version}-modal"
-          if [ "${GITHUB_REF_NAME}" != "${expected}" ]; then
-            echo "release tag ${GITHUB_REF_NAME} does not match ${expected}" >&2
-            exit 1
-          fi
+          base="${rclone_version}-modal"
+          case "${GITHUB_REF_NAME}" in
+            "${base}"|"${base}".[0-9]*) ;;
+            *)
+              echo "release tag ${GITHUB_REF_NAME} does not match ${base} or ${base}.N" >&2
+              exit 1
+              ;;
+          esac
           echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Build all targets
