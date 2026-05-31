@@ -82,6 +82,7 @@ type Fs struct {
 	metaDirtySince time.Time
 	meta           *metadataIndex
 	metaLoaded     bool
+	metaReadOK     bool
 }
 
 func (f *Fs) Name() string { return f.name }

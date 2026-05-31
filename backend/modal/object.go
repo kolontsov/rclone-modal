@@ -278,23 +278,48 @@ func readBlock(tmp *os.File, blockIndex int, size int) ([]byte, error) {
 }
 
 func putBlock(ctx context.Context, putURL string, block []byte) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		body, status, err := putBlockOnce(ctx, putURL, block)
+		if err == nil && status >= 200 && status < 300 {
+			return body, nil
+		}
+		if err != nil {
+			lastErr = err // network/timeout: retriable
+		} else if status == 429 || status >= 500 {
+			lastErr = fmt.Errorf("upload block: %d: %s", status, string(body)) // transient server: retriable
+		} else {
+			return nil, fmt.Errorf("upload block: %d: %s", status, string(body)) // 4xx: not retriable
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, lastErr
+}
+
+func putBlockOnce(ctx context.Context, putURL string, block []byte) ([]byte, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL, bytes.NewReader(block))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, resp.StatusCode, err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("upload block: %s: %s", resp.Status, string(body))
-	}
-	return body, nil
+	return body, resp.StatusCode, nil
 }
 
 func (f *Fs) volumePutFiles(ctx context.Context, files []*pb.VolumePutFiles2Request_File) (*pb.VolumePutFiles2Response, error) {
